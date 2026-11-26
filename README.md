@@ -48,7 +48,7 @@ One-shot mode, if you'd rather not sit in a REPL:
 python -m rental_desk "the AC in unit 3 is broken"
 ```
 
-Run the tests — 38 of them, no API key needed, they never touch the network:
+Run the tests — 46 of them, no API key needed, they never touch the network:
 
 ```bash
 pytest -q
@@ -116,6 +116,45 @@ Four things that are easy to get wrong:
 4. **Tool errors and API errors are different animals.** A bad unit number goes
    back to Claude as a `tool_result` with `is_error: True` — it can fix that. A
    401 or 429 cannot be fixed by thinking harder, so that ends the turn.
+5. **When a request dies half-finished, roll back the whole request.** This one
+   bit us for real — see below.
+
+### The bug worth stealing from this repo
+
+A 529 or a dropped connection can land on the *second* API call of a request,
+after a tool has already run. At that moment the history ends with:
+
+```
+user       "anything in Maadi?"
+assistant  [tool_use: search_listings]        <- asked for a tool
+user       [tool_result: {...}]               <- we answered it, then the next call died
+```
+
+The first version of this loop handled that with `self.messages.pop()`. That
+removes the **tool results**, not the user message, leaving an assistant
+`tool_use` that nothing answers. The API rejects that history with a 400 — and
+keeps rejecting it, so *every later request in the session* fails until you type
+`reset`. One blip, and the conversation is dead.
+
+The fix is to record where the request started and cut back to exactly there:
+
+```python
+def send(self, user_input):
+    start = len(self.messages)            # before appending anything
+    self.messages.append({"role": "user", "content": user_input})
+    ...
+        except anthropic.APIConnectionError as exc:
+            del self.messages[start:]     # drop the whole partial request
+            return self._finish(f"[Connection error] {exc}", request_usage)
+```
+
+`pop()` assumes one message was added. A request can add five. Any rollback in
+an agent loop has to be request-scoped, not message-scoped.
+
+`tests/test_agent_loop.py` guards this with `assert_history_is_sendable()`, which
+checks the invariant the API actually enforces — every `tool_use` answered by a
+matching `tool_result` — and with tests that fail on the **second** call, not the
+first. A test that only fails the first call passes against the buggy code.
 
 ### Error recovery, concretely
 
@@ -152,6 +191,12 @@ Two things this makes visible that are otherwise invisible:
   cache writes at ~125%, so those are tracked in their own buckets.
 
 Rates are a snapshot in `PRICING`. It's an estimate, not a bill.
+
+One more trap here: a refused or failed request still bills for the calls that
+already succeeded. Early versions of this code returned from those paths without
+adding to the session total, so the figure printed at exit was quietly too low.
+Every exit now goes through one `_finish()` method, which is the cheap structural
+fix — with four `return` statements, it's a matter of time before one forgets.
 
 ## Configuration
 

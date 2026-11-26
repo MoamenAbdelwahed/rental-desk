@@ -37,6 +37,14 @@ class FakeUsage:
 
 
 @dataclass
+class FakeHTTPResponse:
+    """Just enough of an httpx response for anthropic.APIStatusError."""
+    status_code: int
+    headers: dict = field(default_factory=dict)
+    request: object = None
+
+
+@dataclass
 class FakeResponse:
     content: list
     stop_reason: str
@@ -53,7 +61,14 @@ class FakeMessages:
         self.calls.append(kwargs)
         if not self.script:
             raise AssertionError("loop made more API calls than the script provided")
-        return self.script.pop(0)
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item          # lets a failure land on the 2nd call, not just the 1st
+        return item
+
+    def queue(self, *responses):
+        """Append more responses, to continue a conversation after a failure."""
+        self.script.extend(responses)
 
 
 class FakeClient:
@@ -71,6 +86,28 @@ def agent_with(script, monkeypatch, **kwargs):
     from rental_desk.pricing import Usage
     agent.session_usage = Usage()
     return agent
+
+
+def assert_history_is_sendable(messages):
+    """The invariant the API enforces: every tool_use has a matching tool_result.
+
+    A history that violates this is rejected with HTTP 400 — and stays rejected
+    for every later request until the conversation is cleared.
+    """
+    pending: list[str] = []
+    for message in messages:
+        content = message["content"]
+        if message["role"] == "assistant":
+            assert not pending, f"tool_use ids never answered: {pending}"
+            pending = [b.id for b in content if getattr(b, "type", None) == "tool_use"]
+        elif isinstance(content, list):
+            answered = [b["tool_use_id"] for b in content if b.get("type") == "tool_result"]
+            assert answered == pending, f"expected results for {pending}, got {answered}"
+            pending = []
+        else:
+            # A plain text user message may not follow an unanswered tool_use.
+            assert not pending, f"text message sent while {pending} was unanswered"
+    assert not pending, f"history ends on an unanswered tool_use: {pending}"
 
 
 # --- tests ---------------------------------------------------------------- #
@@ -204,7 +241,9 @@ def test_refusal_stops_cleanly(monkeypatch):
     assert "declined" in answer
 
 
-def test_api_error_does_not_leave_a_dangling_user_message(monkeypatch):
+def test_api_error_on_the_very_first_call_leaves_nothing_behind(monkeypatch):
+    """Narrow case: the request failed before anything was appended but the user
+    message. See the mid-request tests at the bottom for the harder case."""
     import anthropic
 
     class ExplodingMessages:
@@ -247,3 +286,150 @@ def test_session_usage_accumulates_across_requests(monkeypatch):
     agent.send("two")
     assert agent.session_usage.api_calls == 2
     assert agent.session_usage.input_tokens == 200
+
+
+# --------------------------------------------------------------------------- #
+# Regression: an API failure PART WAY THROUGH a request must not corrupt the
+# conversation. The old code did `self.messages.pop()`, which removed the tool
+# results instead of the user message, leaving a dangling tool_use — and every
+# later request then failed with a 400 until you typed `reset`.
+# --------------------------------------------------------------------------- #
+
+def test_failure_on_the_second_call_rolls_back_the_whole_request(monkeypatch):
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([ToolUseBlock("search_listings", {"area": "Maadi"})], "tool_use"),
+        anthropic.APIConnectionError(request=None),      # fails AFTER a tool ran
+    ], monkeypatch)
+
+    answer, usage = agent.send("anything in Maadi?")
+
+    assert "Connection error" in answer
+    assert usage.api_calls == 1                # the first call was billed
+    assert agent.messages == []                # nothing partial left behind
+    assert_history_is_sendable(agent.messages)
+
+
+def test_conversation_still_usable_after_a_midrequest_failure(monkeypatch):
+    """The bug's real symptom: every LATER request broke, not just the failed one."""
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([ToolUseBlock("search_listings", {"area": "Maadi"})], "tool_use"),
+        anthropic.APIConnectionError(request=None),
+    ], monkeypatch)
+    agent.send("anything in Maadi?")
+
+    # Next request, on the same agent — this is what used to 400 forever.
+    agent.client.messages.queue(FakeResponse([TextBlock("Unit 6 is 9,000 EGP/month.")], "end_turn"))
+    answer, _ = agent.send("what about a 1-bed?")
+
+    assert "Unit 6" in answer
+    assert [m["role"] for m in agent.messages] == ["user", "assistant"]
+    assert_history_is_sendable(agent.messages)
+
+
+def test_midrequest_failure_keeps_earlier_successful_turns(monkeypatch):
+    """Rollback must cut to the start of THIS request, not wipe the history."""
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([TextBlock("Hello.")], "end_turn"),
+        FakeResponse([ToolUseBlock("search_listings", {"area": "Dokki"})], "tool_use"),
+        anthropic.APIStatusError("overloaded", response=FakeHTTPResponse(529), body=None),
+    ], monkeypatch)
+
+    agent.send("hi")                               # succeeds: 2 messages
+    good_history = list(agent.messages)
+    answer, _ = agent.send("flats in Dokki?")      # fails on its 2nd call
+
+    assert "529" in answer
+    assert agent.messages == good_history          # earlier turn untouched
+    assert_history_is_sendable(agent.messages)
+
+
+def test_failure_after_two_tool_rounds_rolls_all_of_it_back(monkeypatch):
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([ToolUseBlock("search_listings", {"rooms": 3}, id="toolu_a")], "tool_use"),
+        FakeResponse([ToolUseBlock("search_listings", {"rooms": 2}, id="toolu_b")], "tool_use"),
+        anthropic.APIConnectionError(request=None),
+    ], monkeypatch)
+
+    agent.send("compare 3-beds and 2-beds")
+
+    assert agent.messages == []
+    assert_history_is_sendable(agent.messages)
+
+
+def test_every_successful_run_leaves_a_sendable_history(monkeypatch, tmp_path):
+    """The invariant checker should also pass on the happy paths."""
+    from rental_desk import tools
+    monkeypatch.setattr(tools, "TICKETS_FILE", tmp_path / "tickets.jsonl")
+
+    agent = agent_with([
+        FakeResponse([ToolUseBlock("search_listings", {"area": "Nasr City"}, id="toolu_1")], "tool_use"),
+        FakeResponse([
+            ToolUseBlock("search_listings", {"area": "Maadi"}, id="toolu_2"),
+            ToolUseBlock("create_maintenance_ticket", {"unit": "3", "issue": "AC"}, id="toolu_3"),
+        ], "tool_use"),
+        FakeResponse([TextBlock("Done.")], "end_turn"),
+    ], monkeypatch)
+
+    agent.send("search, then search and file a ticket")
+    assert_history_is_sendable(agent.messages)
+
+
+# --------------------------------------------------------------------------- #
+# Regression: tokens billed on the refusal and API-error paths were missing from
+# the session total.
+# --------------------------------------------------------------------------- #
+
+def test_session_total_includes_tokens_spent_before_an_api_error(monkeypatch):
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([ToolUseBlock("search_listings", {})], "tool_use"),   # 100 in / 20 out
+        anthropic.APIConnectionError(request=None),
+    ], monkeypatch)
+
+    _, usage = agent.send("anything?")
+
+    assert usage.input_tokens == 100
+    assert agent.session_usage.input_tokens == 100      # was 0 before the fix
+    assert agent.session_usage.output_tokens == 20
+    assert agent.session_usage.api_calls == 1
+
+
+def test_session_total_includes_tokens_spent_on_a_refusal(monkeypatch):
+    @dataclass
+    class Details:
+        explanation: str = "not something I can help with"
+
+    agent = agent_with([FakeResponse([], "refusal", stop_details=Details())], monkeypatch)
+    _, usage = agent.send("...")
+
+    assert agent.session_usage.api_calls == 1
+    assert agent.session_usage.input_tokens == usage.input_tokens == 100
+
+
+def test_session_total_matches_the_sum_of_every_request(monkeypatch):
+    """Whatever the mix of outcomes, the session total is the sum of the parts."""
+    import anthropic
+
+    agent = agent_with([
+        FakeResponse([TextBlock("a")], "end_turn"),
+        FakeResponse([ToolUseBlock("search_listings", {})], "tool_use"),
+        anthropic.APIConnectionError(request=None),
+        FakeResponse([TextBlock("c")], "end_turn"),
+    ], monkeypatch)
+
+    total = 0
+    for text in ("one", "two", "three"):
+        _, usage = agent.send(text)
+        total += usage.input_tokens
+
+    assert agent.session_usage.input_tokens == total
+    assert agent.session_usage.api_calls == 3

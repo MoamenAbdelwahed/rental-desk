@@ -93,8 +93,23 @@ class RentalDeskAgent:
             kwargs["output_config"] = {"effort": self.effort}
         return self.client.messages.create(**kwargs)
 
+    def _finish(self, text: str, request_usage: Usage) -> tuple[str, Usage]:
+        """Single exit point. Every path bills into the session total.
+
+        Tokens spent before a refusal or an API error were still billed, so they
+        belong in the session total too — otherwise the figure printed at exit
+        silently under-reports what you spent.
+        """
+        self.session_usage += request_usage
+        return (text, request_usage)
+
     def send(self, user_input: str) -> tuple[str, Usage]:
         """Run one user request to completion. Returns (answer_text, usage)."""
+        # Where this request's messages begin. On an API error we roll back to
+        # exactly here, which is the only safe place to cut: anything after it
+        # is a partial request — possibly an assistant `tool_use` whose
+        # `tool_result` we never got to send.
+        start = len(self.messages)
         self.messages.append({"role": "user", "content": user_input})
         request_usage = Usage()
 
@@ -103,13 +118,13 @@ class RentalDeskAgent:
                 response = self._call_claude()
             except anthropic.APIStatusError as exc:
                 # An API-level failure is not recoverable by Claude: the turn is
-                # over. Drop the dangling user message so the conversation stays
-                # valid for the next attempt.
-                self.messages.pop()
-                return (f"[API error {exc.status_code}] {exc.message}", request_usage)
+                # over. Roll the conversation back to before this request so the
+                # history stays valid — every tool_use answered by a tool_result.
+                del self.messages[start:]
+                return self._finish(f"[API error {exc.status_code}] {exc.message}", request_usage)
             except anthropic.APIConnectionError as exc:
-                self.messages.pop()
-                return (f"[Connection error] {exc}", request_usage)
+                del self.messages[start:]
+                return self._finish(f"[Connection error] {exc}", request_usage)
 
             request_usage += Usage.from_response(response)
 
@@ -119,15 +134,14 @@ class RentalDeskAgent:
             if response.stop_reason == "refusal":
                 detail = getattr(response, "stop_details", None)
                 reason = getattr(detail, "explanation", None) or "no explanation given"
-                return (f"[Claude declined this request: {reason}]", request_usage)
+                return self._finish(f"[Claude declined this request: {reason}]", request_usage)
 
             if response.stop_reason != "tool_use":
                 # "end_turn" (or max_tokens / stop_sequence) — Claude is done.
                 text = "\n".join(b.text for b in response.content if b.type == "text").strip()
                 if response.stop_reason == "max_tokens":
                     text += "\n[truncated: hit max_tokens]"
-                self.session_usage += request_usage
-                return (text or "[no text in response]", request_usage)
+                return self._finish(text or "[no text in response]", request_usage)
 
             # Claude asked for one or more tools. Run them all.
             tool_results = []
@@ -156,8 +170,7 @@ class RentalDeskAgent:
             # All results go back in a single user message.
             self.messages.append({"role": "user", "content": tool_results})
 
-        self.session_usage += request_usage
-        return (f"[gave up after {MAX_TURNS} tool turns]", request_usage)
+        return self._finish(f"[gave up after {MAX_TURNS} tool turns]", request_usage)
 
     def reset(self) -> None:
         self.messages = []
