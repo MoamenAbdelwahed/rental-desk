@@ -45,7 +45,7 @@ One-shot mode, if you'd rather not sit in a REPL:
 python -m rental_desk "the AC in unit 3 is broken"
 ```
 
-Run the tests (no API key needed — they never touch the network):
+Run the tests — 38 of them, no API key needed, they never touch the network:
 
 ```bash
 pytest -q
@@ -170,7 +170,8 @@ data/
   listings.json    15 sample apartments
   tickets.jsonl    created on first ticket (gitignored)
 tests/
-  test_tools.py    27 tests, no network
+  test_tools.py       the tools, in isolation
+  test_agent_loop.py  the loop, driven by a fake Claude client
 ```
 
 ## Examples
