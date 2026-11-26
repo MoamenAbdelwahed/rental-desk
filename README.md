@@ -8,14 +8,17 @@ Two tools, one hand-written agent loop, no framework.
 
 ```
 you> find me a 2-bedroom under 15k in Nasr City
-  -> search_listings({"area": "Nasr City", "max_price": 15000, "rooms": 2})
-  <- {"match_count": 2, ...}
+  -> search_listings({"area": "Nasr City", "rooms": 2, "max_price": 15000})
+  <- {"match_count": 2, "returned": 2, "currency": "EGP/month", ...
 
 Two options in Nasr City:
-- Unit 1 — 12,500 EGP/month, 95 m², furnished, 3rd floor
-- Unit 3 — 14,000 EGP/month, 105 m², unfurnished, 1st floor
 
-[this request] api calls: 2 · in 3,214 · out 198 · total 3,412 tokens · est. cost $0.02102
+**Unit 1** — 12 Mostafa El-Nahas St. 2 bed, 1 bath, 95 sqm, 3rd floor, furnished. 12,500 EGP/month
+**Unit 3** — 44 Makram Ebeid St. 2 bed, 1 bath, 105 sqm, 1st floor, unfurnished. 14,000 EGP/month
+
+Want to see either one, or shall I widen the search?
+
+[this request] api calls: 2 · in 2,951 · out 288 · total 3,239 tokens · est. cost $0.02195 · tools: search_listings
 ```
 
 **No LangChain, no agent framework.** The whole loop is ~60 lines in
@@ -138,7 +141,7 @@ accumulates it across every API call in one request and prices it from the
 published per-million-token rates:
 
 ```
-[this request] api calls: 3 · in 7,104 · out 412 · total 7,516 tokens · est. cost $0.04582
+[this request] api calls: 3 · in 5,472 · out 352 · total 5,824 tokens · est. cost $0.03616 · tools: search_listings, create_maintenance_ticket
 ```
 
 Two things this makes visible that are otherwise invisible:
@@ -176,7 +179,145 @@ tests/
 
 ## Examples
 
-<!-- EXAMPLES -->
+Real output, Opus 5, `RENTAL_DESK_EFFORT=medium` unless noted. The dim `->` / `<-`
+lines are the agent showing you each tool call and what came back.
+
+### 1. A straight search
+
+```
+$ python -m rental_desk "find me a 2-bedroom under 15k in Nasr City"
+
+  -> search_listings({"area": "Nasr City", "rooms": 2, "max_price": 15000})
+  <- {"match_count": 2, "returned": 2, "currency": "EGP/month", "listings": [{"unit": "1", ...
+
+Two options in Nasr City:
+
+**Unit 1** — 12 Mostafa El-Nahas St. 2 bed, 1 bath, 95 sqm, 3rd floor, furnished. Elevator, balcony, AC. **12,500 EGP/month**
+
+**Unit 3** — 44 Makram Ebeid St. 2 bed, 1 bath, 105 sqm, 1st floor, unfurnished. Elevator, AC. **14,000 EGP/month**
+
+Want to see either one, or shall I widen the search?
+
+[this request] api calls: 2 · in 2,951 · out 288 · total 3,239 tokens · est. cost $0.02195 · tools: search_listings
+```
+
+Note "15k" became `max_price: 15000`, and "2-bedroom" became `rooms: 2`. Two API
+calls: one where Claude asks for the tool, one where it writes the answer.
+
+### 2. A follow-up question — answered with no tool call
+
+```
+$ python -m rental_desk
+
+you> what do you have in Maadi?
+  -> search_listings({"area": "Maadi"})
+  <- {"match_count": 2, "returned": 2, "currency": "EGP/month", "listings": [{"unit": "6", ...
+
+Two available in Maadi, both furnished:
+
+- **Unit 6** — 3 Road 254, Degla. 1 bed, 1 bath, 60 sqm, 5th floor. Elevator, AC. 9,000 EGP/month.
+- **Unit 4** — 9 Road 231, Degla. 2 bed, 2 bath, 120 sqm, 2nd floor. Elevator, balcony, AC, security. 16,500 EGP/month.
+
+Want me to look at other areas or a specific price range?
+
+[this request] api calls: 2 · in 2,881 · out 237 · total 3,118 tokens · est. cost $0.02033 · tools: search_listings
+
+you> which of those is cheapest, and is it furnished?
+
+Unit 6 is the cheapest at 9,000 EGP/month, and yes, it's furnished. It's a 1-bedroom, 60 sqm, 5th floor at 3 Road 254, Degla, with an elevator and AC.
+
+[this request] api calls: 1 · in 1,798 · out 106 · total 1,904 tokens · est. cost $0.01164
+
+you> quit
+[session total] api calls: 3 · in 4,679 · out 343 · total 5,022 tokens · est. cost $0.03197 · tools: search_listings
+```
+
+The follow-up took **one API call and zero tool calls** — the listings were
+already in the conversation, so Claude answered from context. Notice the second
+request still cost 1,798 input tokens: that's the whole conversation plus the
+earlier tool result being resent. This is what "context grows" means in money.
+
+### 3. Filing a maintenance ticket
+
+```
+$ python -m rental_desk "the AC in unit 3 is broken"
+
+  -> create_maintenance_ticket({"unit": "3", "issue": "The air conditioning unit is broken.", "priority": "high"})
+  <- {"created": true, "file": ".../data/tickets.jsonl", "ticket": {"ticket_id": "MT-0001", ...
+
+Ticket MT-0001 is open for unit 3, broken AC, high priority. Anything else?
+
+[this request] api calls: 2 · in 2,853 · out 200 · total 3,053 tokens · est. cost $0.01927 · tools: create_maintenance_ticket
+```
+
+Nobody said "high priority" — the system prompt says a broken AC is high, and
+Claude filled the field in. In `data/tickets.jsonl`:
+
+```json
+{"ticket_id": "MT-0001", "unit": "3", "issue": "The air conditioning unit is broken.", "priority": "high", "status": "open", "created_at": "2026-11-26T18:18:48+00:00"}
+```
+
+### 4. A tool error, and Claude recovering from it
+
+```
+$ RENTAL_DESK_EFFORT=low python -m rental_desk "the AC in unit 23 is broken"
+
+  -> create_maintenance_ticket({"unit": "23", "issue": "Air conditioning unit is broken.", "priority": "high"})
+  <- error ERROR: Unknown unit '23'. No ticket was created. Valid units are: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15. Ask the user which unit they meant, or s...
+
+Unit 23 isn't in our inventory — we only manage units 1 through 15. Which unit did you mean?
+
+[this request] api calls: 2 · in 2,771 · out 156 · total 2,927 tokens · est. cost $0.01775 · tools: create_maintenance_ticket!
+```
+
+The tool raised, the loop caught it, sent it back as a `tool_result` with
+`is_error: True`, and Claude read the message and asked the right question. No
+traceback, no dropped turn, nothing written to the ticket file. The `!` in
+`create_maintenance_ticket!` marks the call that errored.
+
+**Effort changes the strategy here, which is worth seeing for yourself.** At the
+default `medium`, Claude never hits this error — it calls `search_listings`
+first to check the unit exists, then declines:
+
+```
+$ python -m rental_desk "the AC in unit 42 is broken, file it as urgent"
+
+  -> search_listings({"include_unavailable": true, "limit": 50})
+  <- {"match_count": 15, "returned": 15, ...
+
+There's no unit 42 in our inventory — the units run 1 to 15. Which unit is it?
+
+[this request] api calls: 2 · in 4,685 · out 327 · total 5,012 tokens · est. cost $0.03160 · tools: search_listings
+```
+
+Two different correct behaviours: verify-then-act (safer, more tokens) versus
+try-and-recover (cheaper, needs the error path to be solid). Your error messages
+are what make the second one viable.
+
+### 5. Two tools chained in one request
+
+```
+$ python -m rental_desk "what's the cheapest 3-bedroom you have, and file an urgent ticket for a burst water pipe in it"
+
+  -> search_listings({"rooms": 3, "limit": 5})
+  <- {"match_count": 4, "returned": 4, "currency": "EGP/month", "listings": [{"unit": "2", ...
+  -> create_maintenance_ticket({"unit": "2", "issue": "Burst water pipe in the apartment", "priority": "urgent"})
+  <- {"created": true, "file": ".../data/tickets.jsonl", "ticket": {"ticket_id": "MT-0002", ...
+
+The cheapest 3-bedroom is Unit 2, 5 Abbas El-Akkad St, Nasr City — 18,000 EGP/month, furnished, 140 sqm, 7th floor, 2 bathrooms.
+
+Urgent ticket MT-0002 filed for the burst water pipe in Unit 2. Status: open.
+
+[this request] api calls: 3 · in 5,472 · out 352 · total 5,824 tokens · est. cost $0.03616 · tools: search_listings, create_maintenance_ticket
+```
+
+Three API calls, two tools, one typed sentence. Claude had to search first
+because it couldn't know which unit was cheapest, then feed that unit number
+into the second tool. **There is no code in this repo that plans that sequence** —
+the loop just keeps going while `stop_reason == "tool_use"`. It also chose
+`priority: "urgent"` on its own, because a burst pipe matches the urgent rule in
+the system prompt.
+
 
 ## License
 
