@@ -25,6 +25,12 @@ Want to see either one, or shall I widen the search?
 [`rental_desk/agent.py`](rental_desk/agent.py). That's deliberate: the point is to
 see what a framework hides.
 
+> **New to this?** [`LEARN.md`](LEARN.md) is a walkthrough from zero — what a tool
+> call actually is, how the message list grows, the two invariants the API
+> enforces, where the money goes, and the four bugs we hit building it.
+> [`NOTES.md`](NOTES.md) is the experiment log: predictions written before the
+> code, then what really happened.
+
 ## Run it in 5 minutes
 
 You need Python 3.10+ and an [Anthropic API key](https://console.anthropic.com/settings/keys).
