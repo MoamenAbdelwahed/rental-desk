@@ -30,7 +30,7 @@ see what a framework hides.
 You need Python 3.10+ and an [Anthropic API key](https://console.anthropic.com/settings/keys).
 
 ```bash
-git clone https://github.com/m-abdelwahed-nimblr/rental-desk.git
+git clone https://git.home/moamen/rental-desk.git
 cd rental-desk
 
 python3 -m venv .venv && source .venv/bin/activate
