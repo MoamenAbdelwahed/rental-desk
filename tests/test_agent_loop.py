@@ -89,10 +89,16 @@ def agent_with(script, monkeypatch, **kwargs):
 
 
 def assert_history_is_sendable(messages):
-    """The invariant the API enforces: every tool_use has a matching tool_result.
+    """Every tool_use is answered by a matching tool_result in the next message.
 
-    A history that violates this is rejected with HTTP 400 — and stays rejected
-    for every later request until the conversation is cleared.
+    Note this is STRICTER than the API, measured 2026-11-30 (see NOTES.md, E2):
+    the API accepts results spread across consecutive user messages, and only
+    rejects a tool_use that is never answered before the next assistant turn.
+    This checks the convention *this repo* follows — one message, all results —
+    because that is what keeps Claude willing to request parallel calls.
+
+    A history with a genuinely unanswered tool_use is rejected with HTTP 400,
+    and stays rejected for every later request until the conversation is cleared.
     """
     pending: list[str] = []
     for message in messages:
