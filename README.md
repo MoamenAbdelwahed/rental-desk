@@ -223,9 +223,11 @@ rental_desk/
 data/
   listings.json    15 sample apartments
   tickets.jsonl    created on first ticket (gitignored)
+  docs/            house rules + 3 leases, written to disagree on purpose
 tests/
   test_tools.py       the tools, in isolation
   test_agent_loop.py  the loop, driven by a fake Claude client
+  answer-key.md       correct answers to 55 policy questions, with clause refs
 ```
 
 ## Examples
