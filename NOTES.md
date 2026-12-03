@@ -195,8 +195,8 @@ Two consequences:
 |---|---|---|
 | P1 | 400, `tool_result` without `tool_use`, on the 2nd call | **Right** (wrinkle unverified) |
 | P2 | 400, unanswered `tool_use` when results are split | **Wrong** — accepted; breaks only when a result is *missing* |
-| P3 | ~900 tokens of fixed prefix | not yet run |
-| P4 | silently no caching, prefix under the 1024 minimum | not yet run |
+| P3 | ~900 tokens of fixed prefix | see round 2 — **wrong**, it's 1,257 |
+| P4 | silently no caching, prefix under the 1024 minimum | see round 2 — **wrong**, caching works |
 
 Cost of round 1: 5 live runs, ~$0.065.
 
@@ -205,3 +205,133 @@ structural and the API screams about it immediately (E1, E2b). The other is
 behavioural, accepted silently, and only shows up in the bill (E2). The first
 kind teaches you fast. The second kind is what a framework would have quietly
 got right for me, and the reason to read the docs sentence I skimmed past.
+
+---
+
+## Round 2 — P3 and P4
+
+Run 2026-12-03. Scripts kept in `experiments/` so the numbers can be
+re-measured rather than trusted. Predictions above are still unedited.
+
+### P3. How much of every request is the fixed prefix — **prediction wrong**
+
+`experiments/p3_prefix_tokens.py`, measured with `count_tokens` (free, no
+generation). Measured by subtraction against a bare 1-character message.
+
+```
+model: claude-opus-5
+
+envelope (bare 1-char message)                      7
+system prompt alone                               315
+both tool schemas alone                           942
+    search_listings                               710
+    create_maintenance_ticket                     518
+-----------------------------------------------------
+FIXED PREFIX (system + tools)                    1257
+
+share of the 1,798-token follow-up turn that was fixed prefix: 70%
+```
+
+| | Predicted | Actual | |
+|---|---|---|---|
+| System prompt | ~330 | **315** | near exact |
+| Tool schemas | ~550 | **942** | **71% under** |
+| Fixed prefix | ~900 | **1257** | **40% under** |
+| Share of the follow-up turn | ~50% | **70%** | under |
+
+**Wrong, and wrong in an instructive direction.** My system-prompt guess was
+within 5%, because prose is easy to eyeball at ~1.3 tokens/word. The tool
+schemas were nearly double my guess. **JSON schemas are far more
+token-expensive than they look.** Every `{`, `"type"`, `"description"`, and
+nesting level is tokens, and the field names repeat for every property. Two
+tools with eleven properties between them cost **three times** the entire
+system prompt.
+
+The practical consequence: **70% of that eight-word follow-up turn was fixed
+prefix.** The conversation was the minority of what I paid for. And a fixed
+prefix is the one part of a request you can do something about — it's identical
+every call, which is exactly what caching is for.
+
+An oddity worth recording: measured alone, `search_listings` is 710 and
+`create_maintenance_ticket` is 518, which sums to 1228 — but together they are
+942. So ~286 tokens are shared per-request tool overhead, counted once no matter
+how many tools you declare. Adding the *second* tool only cost 232 marginal
+tokens, not 518. Tools get cheaper per tool as you add them.
+
+### P4. What `cache_control` on tools + system changes on the second call — **headline wrong, conditional right**
+
+My headline prediction was **"nothing at all"** — that the prefix would be under
+the 1024-token minimum and caching would silently do nothing. P3 killed that
+before I ran it: the prefix is **1257**, which is 233 over the minimum. I had
+written an escape clause ("if P3 comes in above ~1024, P4 flips: caching should
+work, and the saving on the cached portion should be about 90%"), and that is
+what happened.
+
+`experiments/p4_prompt_caching.py` — the same request four times, twice without
+a cache breakpoint and twice with one at the end of the system prompt (the API
+renders the prefix as `tools -> system -> messages`, so one breakpoint covers
+both):
+
+```
+                     input   write    read   out        cost
+no cache, call 1      1273       0       0     4    $0.00647
+no cache, call 2      1273       0       0     4    $0.00647
+cached,   call 1        83    1190       0     4    $0.00795
+cached,   call 2        83       0    1190     4    $0.00111
+
+steady-state (2nd call of each pair): uncached $0.00647 -> cached $0.00111  (-82.8%)
+cache actually engaged: YES (cache_read_input_tokens = 1190)
+```
+
+Three things in that table are worth more than the prediction:
+
+**1. The first cached call is *more expensive*, not less.** `$0.00795` vs
+`$0.00647` — **+23%**. Cache writes bill at 1.25×. Caching is not a free
+optimisation; it's an investment with a payback period. Break-even here is
+**1.3 calls**: you pay $0.00148 extra once, then save $0.00536 every call after.
+From the second call on, you are ahead. For a one-shot script, `cache_control`
+makes it strictly worse.
+
+**2. 1,190 of 1,273 input tokens got cached — 93%.** The 83 that didn't are the
+user message plus envelope, which change every call and so sit after the
+breakpoint. That is the whole design principle: **stable content first, volatile
+content last.** Note 1,190 ≠ the 1,257 that `count_tokens` reported for
+system+tools; the two are measured slightly differently, so treat `count_tokens`
+as a planning estimate and `usage` as the billing truth.
+
+**3. The total saving is 82.8%, not 90%.** Cached tokens are billed at 10% — a
+90% saving *on the cached portion*. But output tokens and the 83 uncached input
+tokens are unaffected, so the end-to-end number is lower. With a longer answer,
+output would dominate and the percentage would fall further. **Caching compresses
+your input bill, and does nothing about output.** Since output is 5× dearer per
+token on Opus 5, caching matters most for exactly the shape this agent has —
+large fixed prefix, short answers.
+
+### Scoreboard, final
+
+| | Prediction | Outcome |
+|---|---|---|
+| P1 | 400, `tool_result` without `tool_use`, on the 2nd call | **Right** (empty-content wrinkle unverified) |
+| P2 | 400 when results are split across messages | **Wrong** — accepted; fails only when a result is *missing* |
+| P3 | ~900-token fixed prefix, ~50% of the turn | **Wrong** — 1,257 and 70%; underestimated schemas by 71% |
+| P4 | silently no caching (prefix under 1024) | **Wrong** on the headline; the conditional branch was right |
+
+**One right, three wrong.** Worth sitting with. The two I got nearest were about
+things I could reason about from first principles (protocol rules, prose token
+counts). The three I missed were all cases where I trusted a remembered rule
+instead of measuring: a docs sentence about "the next message", a guess at schema
+size, a 1024-token threshold I never checked against the actual prefix.
+
+**The through-line of both rounds: measure the thing.** Every wrong prediction
+cost one cheap API call to correct. P3 cost nothing at all — `count_tokens` is
+free, and it would have corrected P4 before I ran it.
+
+### What to do about it (not yet done)
+
+The prefix is 1,257 tokens, identical on every call, and this agent makes 2-3
+calls per request. Putting `cache_control` on the system block is a **one-line
+change for roughly 80% off the input bill** from the second call of each
+conversation onward. It is not in `agent.py` yet — deliberately, so the README
+cost figures keep matching an uncached baseline. That's round 3.
+
+Cost of round 2: 4 live calls plus 7 free `count_tokens` calls, ~$0.022.

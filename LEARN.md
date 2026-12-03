@@ -419,6 +419,69 @@ the listings in the conversation, so it answered from memory. Not every turn in
 an agent needs a tool, and a loop like this handles that automatically — the
 first response simply comes back with `stop_reason == "end_turn"`.
 
+### (c) Most of what you pay for isn't the conversation
+
+We measured it (`experiments/p3_prefix_tokens.py`, free — `count_tokens` doesn't
+generate anything):
+
+```
+system prompt alone                               315
+both tool schemas alone                           942
+    search_listings                               710
+    create_maintenance_ticket                     518
+FIXED PREFIX (system + tools)                    1257
+```
+
+**Of that 1,798-token follow-up turn, 1,257 tokens — 70% — was fixed prefix.**
+The same bytes, re-sent on every single call, forever.
+
+Two lessons in those numbers:
+
+**JSON schemas are expensive.** Two tools cost **three times** the whole system
+prompt. Every `"description"`, `"type"` and brace is tokens, and field names
+repeat per property. I guessed 550 and the real answer was 942 — I was 71% under.
+If you find yourself adding a twentieth tool, that's a real bill.
+
+**But tools get cheaper per tool.** Measured alone they're 710 and 518 (= 1,228),
+yet together they're 942. About 286 tokens are shared overhead charged once. The
+*second* tool only cost 232 marginal tokens.
+
+### (d) Prompt caching: ~80% off, but the first call costs more
+
+A fixed prefix that never changes is exactly what caching is for. You mark a
+breakpoint and the API stores everything before it; later calls re-use it at 10%
+of the price. Measured (`experiments/p4_prompt_caching.py`):
+
+```
+                     input   write    read   out        cost
+no cache, call 1      1273       0       0     4    $0.00647
+no cache, call 2      1273       0       0     4    $0.00647
+cached,   call 1        83    1190       0     4    $0.00795   ← MORE expensive
+cached,   call 2        83       0    1190     4    $0.00111   ← 83% cheaper
+```
+
+**Beginner trap #6: caching is an investment, not a free win.** Cache *writes*
+bill at 1.25×, so the first call costs **23% more**. Break-even here is 1.3
+calls — from the second call on you're ahead, but for a one-shot script
+`cache_control` makes things strictly worse.
+
+Two details that explain the shape of that table:
+
+- **1,190 of 1,273 tokens cached (93%).** The 83 that didn't are the user's
+  message, which changes every call. That's the rule: **stable content first,
+  volatile content last.** Anything before the breakpoint must be byte-identical
+  or nothing matches — a timestamp or a UUID in your system prompt silently
+  destroys caching.
+- **The saving is 82.8%, not 90%.** Cached *input* is 10% of price, but output
+  tokens are untouched. Caching compresses your input bill and does nothing for
+  output — which on Opus 5 is 5× dearer per token. So caching helps most for
+  exactly this shape: big fixed prefix, short answers.
+
+Verify it worked by checking `usage.cache_read_input_tokens`. **If it's 0 on
+repeated identical calls, caching silently isn't happening** — there's no error,
+you just pay full price. Common causes: a prefix under the ~1024-token minimum,
+or something varying inside it.
+
 ---
 
 ## 7. The two experiments, and why being wrong was the useful part
@@ -562,7 +625,7 @@ nothing.
 | **agentic loop** | The `while` loop that keeps going while `stop_reason == "tool_use"`. |
 | **`is_error`** | Flag on a `tool_result` saying "this failed" so Claude can recover. |
 | **effort** | How hard the model thinks. `low` is cheaper; `high` reasons more. Changes its *strategy*, not just its depth (see below). |
-| **prompt caching** | Paying ~10% for a repeated prefix instead of full price. Needs a prefix over ~1024 tokens. |
+| **prompt caching** | Paying ~10% for a repeated prefix instead of full price. Needs a prefix over ~1024 tokens; writes cost 1.25×, so it pays back from the 2nd call. |
 | **idempotency** | Running the same operation twice has the same effect as once. What §8's deeper bug needs. |
 
 One genuinely surprising thing about `effort`, observed this session. Asked to
@@ -585,9 +648,11 @@ buy you the cheaper strategy.
    schema to `TOOLS`, add it to `TOOL_FUNCTIONS`. **Change nothing in
    `agent.py`.** Proving that to yourself is the point — the loop doesn't care how
    many tools exist. This is the clean seam for Project A.
-2. **Run predictions P3 and P4 from `NOTES.md`** (still unrun): measure how much
-   of every request is just the fixed system-prompt-plus-schemas prefix, then try
-   `cache_control` and see whether anything actually caches.
+2. **Turn on caching.** P3/P4 are now measured (§6c–d): the prefix is 1,257
+   tokens and caching cuts the input bill ~80% from the second call onward. It's
+   a one-line change to `agent.py` — put `cache_control` on the system block.
+   It's deliberately *not* done yet, so the README's cost figures still match an
+   uncached baseline. Do it, then re-run the examples and watch the numbers move.
 3. **Fix the side-effect bug from §8.** Hardest and most valuable. Make
    `create_maintenance_ticket` idempotent, or two-phase.
 4. **Break something else on a branch and predict it first.** Delete the
